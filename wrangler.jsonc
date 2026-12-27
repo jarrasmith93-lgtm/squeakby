@@ -3,5 +3,11 @@
   "name": "squeakby",
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "./public" },
+  // Deploying connects these addresses (DNS and https included).
+  "routes": [
+    { "pattern": "squeakbygame.com", "custom_domain": true },
+    { "pattern": "www.squeakbygame.com", "custom_domain": true }
+  ],
+  "workers_dev": false,
   "preview_urls": false
 }
