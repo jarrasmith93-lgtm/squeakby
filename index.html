@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Squeakby</title>
+<meta name="description" content="Squeakby: guide the mouse cursor from START to FINISH without touching the walls. 15 levels, one control, free in your browser.">
+<style>
+html,body{margin:0;height:100%;min-height:420px;background:#008080;overflow:hidden;overscroll-behavior:none}
+canvas{position:fixed;left:0;top:0;display:block;image-rendering:pixelated;image-rendering:crisp-edges;image-rendering:pixelated;touch-action:none;cursor:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="Squeakby. Move the mouse or drag a finger from START to FINISH without touching the walls."></canvas>
+<script>
+'use strict';
+/* ---------- LEVELS ----------
+   Board is 1000 x 600 units. g = starting gap, T = seconds until the walls shut
+   (0 = they never move), r = corner roundness, p = middle line of the path.
+   Every level starts where the last one finished. */
+const LEVELS=[
+ {g:200,T:0, r:0,  p:[[100,300],[900,300]]},
+ {g:170,T:0, r:0,  p:[[900,300],[100,420]]},
+ {g:145,T:0, r:0,  p:[[100,420],[900,180]]},
+ {g:125,T:0, r:200,p:[[900,180],[480,180],[100,440]]},
+ {g:108,T:0, r:150,p:[[100,440],[330,440],[640,160],[900,160]]},
+ {g:94, T:0, r:110,p:[[900,160],[700,160],[560,430],[360,430],[100,190]]},
+ {g:82, T:0, r:90, p:[[100,190],[380,190],[380,450],[700,450],[900,170]]},
+ {g:66, T:26,r:100,p:[[900,170],[670,170],[520,420],[320,420],[100,200]]},
+ {g:58, T:23,r:70, p:[[100,200],[330,200],[330,440],[600,440],[600,190],[900,190]]},
+ {g:51, T:21,r:28, p:[[900,190],[700,190],[700,430],[480,150],[300,430],[100,430]]},
+ {g:44, T:20,r:50, p:[[100,430],[280,430],[280,160],[500,160],[500,420],[720,420],[900,220]]},
+ {g:38, T:19,r:45, p:[[900,220],[620,110],[280,110],[280,290],[460,290],[460,480],[100,480]]},
+ {g:35, T:18,r:40, p:[[100,480],[270,480],[270,130],[430,130],[430,400],[600,400],[600,180],[900,180]]},
+ {g:33, T:18,r:36, p:[[900,180],[720,180],[720,420],[590,420],[590,170],[440,170],[440,420],[280,420],[100,260]]},
+ {g:31, T:17,r:32, p:[[100,260],[250,260],[250,440],[390,440],[390,180],[530,180],[530,420],[670,420],[670,240],[900,240]]}
+];
+const TOUCH_HELP=1.2;            // a finger is less exact than a mouse: closing-wall levels are a bit wider
+
+/* ---------- LOOK ---------- */
+const GR='#c0c0c0',DG='#808080',WH='#ffffff',BK='#000000',NV='#000080',TL='#008080';
+const ARROW=['X','XX','X.X','X..X','X...X','X....X','X.....X','X......X','X.......X','X........X','X.....XXXXX','X..X..X','X.X X..X','XX  X..X','X    X..X','     X..X','      XX'];
+const cv=document.getElementById('c'),g=cv.getContext('2d',{alpha:false});
+let kd=2,dpr=1,W=0,H=0,FS=18,tall=false,BW=1000,BH=600,S=.5,win={},ox=0,oy=0;   // S = pixels per unit
+let bmp,bctx,img,px32,dist,lastKey='';
+
+/* ---------- STATE ---------- */
+let save={lv:0,deaths:0,time:0,sound:true};
+try{const s=JSON.parse(localStorage.getItem('squeakby')||'null');if(s&&s.lv>=0&&s.lv<LEVELS.length)save=Object.assign(save,s)}catch(e){}
+const store=()=>{try{localStorage.setItem('squeakby',JSON.stringify(save))}catch(e){}};
+let st='menu',stAt=0,box=null,buttons=[],touch=false,finger=null;
+let tip={x:0,y:0},ptr={x:0,y:0},seen=false,path=[],A,Z,leftAt=0,attemptAt=0,mult=1;
+
+/* ---------- GEOMETRY ---------- */
+function curve(p,r){                                   // straight lines with rounded corners -> many short pieces
+  const o=[p[0]];
+  for(let i=1;i<p.length-1;i++){
+    const b=p[i],u=q=>{const l=Math.hypot(q[0]-b[0],q[1]-b[1]),k=Math.min(r,l/2)/l;return[b[0]+(q[0]-b[0])*k,b[1]+(q[1]-b[1])*k]},s=u(p[i-1]),e=u(p[i+1]);
+    for(let j=0;j<=10;j++){const t=j/10,v=1-t;o.push([v*v*s[0]+2*t*v*b[0]+t*t*e[0],v*v*s[1]+2*t*v*b[1]+t*t*e[1]])}
+  }
+  o.push(p[p.length-1]);return o;
+}
+function away(x,y){                                    // distance from the middle of the path
+  let m=1e9;
+  for(let i=1;i<path.length;i++){
+    const a=path[i-1],b=path[i],dx=b[0]-a[0],dy=b[1]-a[1],l=dx*dx+dy*dy;
+    let t=l?((x-a[0])*dx+(y-a[1])*dy)/l:0;
+    if((i===1&&t<0)||(i===path.length-1&&t>1))continue;   // flat ends, hidden under START and FINISH
+    t=Math.max(0,Math.min(1,t));const ex=x-a[0]-dx*t,ey=y-a[1]-dy*t,d=ex*ex+ey*ey;
+    if(d<m)m=d;
+  }
+  return Math.sqrt(m);
+}
+const inside=(z,x,y)=>x>=z.x&&x<=z.x+z.w&&y>=z.y&&y<=z.y+z.h;
+let cur=0;const L=()=>LEVELS[cur];
+const fullGap=()=>L().g*mult;
+function gapAt(sec){return L().T?fullGap()*Math.max(0,1-sec/L().T):fullGap()}
+const gapNow=()=>gapAt(st==='run'&&leftAt?(performance.now()-leftAt)/1000:st==='dead'?deadSec:0);
+let deadSec=0;
+
+function loadLevel(){
+  cur=save.lv;const l=L(),pts=l.p.map(q=>tall?[q[1],q[0]]:q);
+  mult=touch&&l.T?TOUCH_HELP:1;
+  path=curve(pts,l.r);
+  const zone=q=>{const w=tall?Math.max(200,l.g+14):160,h=tall?110:Math.max(130,l.g+14);return{x:q[0]-w/2,y:q[1]-h/2,w,h}};
+  A=zone(pts[0]);Z=zone(pts[pts.length-1]);
+  const w=bmp.width,h=bmp.height;                      // one distance per pixel, so what you see is exactly what can hit you
+  for(let j=0;j<h;j++)for(let i=0;i<w;i++)dist[j*w+i]=away((i+.5)/S,(j+.5)/S);
+  lastKey='';toWait();
+}
+function set(s){st=s;stAt=performance.now()}
+function toWait(){
+  leftAt=0;set('wait');
+  if(touch){tip={x:A.x+A.w/2,y:A.y+A.h/2}}else tip={...ptr};
+  tryArm();
+}
+function tryArm(){if(st==='wait'&&(touch||seen)&&inside(A,tip.x,tip.y)){set('run');leftAt=0;attemptAt=performance.now()}}
+
+/* ---------- PLAY ---------- */
+function moveTo(nx,ny){
+  if(st==='wait'){tip={x:nx,y:ny};tryArm();return}
+  if(st!=='run')return;
+  const x0=tip.x,y0=tip.y,n=Math.max(1,Math.ceil(Math.hypot(nx-x0,ny-y0)/1.5));
+  for(let i=1;i<=n;i++){                               // check the whole line travelled: no jumping through walls
+    tip={x:x0+(nx-x0)*i/n,y:y0+(ny-y0)*i/n};
+    if(check())return;
+  }
+}
+function check(){
+  if(inside(Z,tip.x,tip.y)){finish();return true}
+  if(inside(A,tip.x,tip.y)){leftAt=0;return false}     // back in START: walls open again
+  if(!leftAt)leftAt=performance.now();
+  if(away(tip.x,tip.y)>gapNow()/2){die();return true}
+  return false;
+}
+function clock(){save.time+=performance.now()-attemptAt;attemptAt=performance.now()}
+function die(){
+  deadSec=leftAt?(performance.now()-leftAt)/1000:0;clock();save.deaths++;store();set('dead');beep([[120,0,.09],[75,.07,.13]]);
+}
+function finish(){
+  clock();
+  if(cur===LEVELS.length-1){
+    const m=Math.floor(save.time/60000),s=Math.floor(save.time/1000)%60;
+    box={big:'You made it!',lines:['You beat all 15 levels.','Deaths: '+save.deaths,'Time: '+(m?m+' min ':'')+s+' sec'],buttons:[['Play again',newGame],[soundName(),flipSound]]};
+    set('win');save.lv=0;save.deaths=0;save.time=0;store();beep([[523,0,.12],[659,.12,.12],[784,.24,.12],[1047,.36,.3]]);
+  }else{
+    save.lv++;store();
+    const n=save.lv+1;
+    box=n===8?{big:'Level 8',lines:['The walls close in now.','Keep moving!'],buttons:[]}:{big:'Level '+n,lines:n===15?['Last one!']:[],buttons:[]};
+    set('clear');beep([[523,0,.08],[784,.08,.14]]);
+  }
+}
+function newGame(){save.lv=0;save.deaths=0;save.time=0;store();box=null;loadLevel()}
+function resume(){box=null;loadLevel()}
+function menu(){
+  if(st==='run')clock();
+  const going=save.lv>0||save.deaths>0;
+  box={big:'Squeakby',lines:['Get to FINISH.',"Don't touch the walls."],buttons:going?[['Play level '+(save.lv+1),resume],['New game',newGame],[soundName(),flipSound]]:[['Play',resume],[soundName(),flipSound]]};
+  store();set('menu');
+}
+function soundName(){return'Sound: '+(save.sound?'on':'off')}
+function flipSound(){save.sound=!save.sound;if(st==='win'||st==='menu')box.buttons[box.buttons.length-1][0]=soundName();store();beep([[660,0,.08]])}
+function abandon(){if(st==='run'){clock();store();toWaitQuiet()}}   // left the board: no death, back to START
+function toWaitQuiet(){seen=false;finger=null;toWait()}
+
+/* ---------- SOUND (made here, no files) ---------- */
+let ac=null;
+function wake(){try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();if(ac.state==='suspended')ac.resume()}catch(e){}}
+function beep(notes){
+  if(!save.sound||!ac)return;
+  for(const[f,at,len]of notes){
+    const o=ac.createOscillator(),v=ac.createGain(),t=ac.currentTime+at+.01;
+    o.type='square';o.frequency.value=f;v.gain.setValueAtTime(.05,t);v.gain.setValueAtTime(.05,t+len*.6);v.gain.linearRampToValueAtTime(0,t+len);
+    o.connect(v);v.connect(ac.destination);o.start(t);o.stop(t+len+.02);
+  }
+}
+
+/* ---------- INPUT: one mouse or one finger ---------- */
+const toPix=e=>({x:e.clientX*dpr/kd,y:e.clientY*dpr/kd});
+const toBoard=q=>({x:(q.x-ox)/S,y:(q.y-oy)/S});
+let mpix={x:-99,y:-99},fpix=null;
+function each(e,fn){const c=e.getCoalescedEvents?e.getCoalescedEvents():[];c.forEach(fn);fn(e)}
+function setMode(t){if(touch!==t){touch=t;if(st==='wait'||st==='run'){if(st==='run')clock();loadLevel()}}}
+function press(q){
+  if((st==='menu'||st==='win')){const b=buttons.find(b=>inside(b,q.x,q.y));if(b){wake();b.fn();return true}return true}
+  if(st!=='clear'&&inside({x:win.x+win.w-FS*2,y:win.y,w:FS*2,h:win.bar+8},q.x,q.y)){menu();return true}
+  return false;
+}
+cv.addEventListener('pointerdown',e=>{
+  e.preventDefault();wake();
+  const t=e.pointerType!=='mouse',q=toPix(e);
+  if(t&&finger!==null)return;
+  if(!t){mpix=q;ptr=toBoard(q);seen=true}
+  if(t!==touch)setMode(t);
+  if(press(q)){if(!t&&st==='wait'){tip={...ptr};tryArm()}return}
+  if(t){finger=e.pointerId;fpix=q;try{cv.setPointerCapture(finger)}catch(_){}}
+});
+cv.addEventListener('pointermove',e=>{
+  e.preventDefault();
+  if(e.pointerType==='mouse'){
+    if(touch)setMode(false);
+    seen=true;
+    each(e,c=>{mpix=toPix(c);ptr=toBoard(mpix);moveTo(ptr.x,ptr.y)});
+  }else if(e.pointerId===finger){
+    each(e,c=>{const q=toPix(c);moveTo(tip.x+(q.x-fpix.x)/S,tip.y+(q.y-fpix.y)/S);fpix=q});
+  }
+});
+const lift=e=>{wake();if(e.pointerId===finger)finger=null};
+cv.addEventListener('pointerup',lift);cv.addEventListener('pointercancel',lift);
+cv.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse'){seen=false;mpix={x:-99,y:-99};abandon()}});
+for(const n of['touchstart','touchmove','touchend','gesturestart','contextmenu','dblclick'])document.addEventListener(n,e=>e.preventDefault(),{passive:false});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)abandon()});
+
+/* ---------- DRAWING ---------- */
+const words=new Map();
+function word(s,size,col,bold){                        // hard-edged letters, no smoothing
+  const key=s+'|'+size+col+bold;let c=words.get(key);if(c)return c;
+  if(words.size>150)words.clear();
+  const font=(bold?'bold ':'')+size+'px Arial,"Liberation Sans",Helvetica,sans-serif';
+  c=document.createElement('canvas');let x=c.getContext('2d');x.font=font;
+  c.width=Math.ceil(x.measureText(s).width)+2;c.height=Math.ceil(size*1.3);
+  x=c.getContext('2d');x.font=font;x.fillStyle=col;x.textBaseline='middle';x.fillText(s,1,Math.round(c.height/2)+.5);
+  const d=x.getImageData(0,0,c.width,c.height),n=parseInt(col.slice(1),16);
+  for(let i=0;i<d.data.length;i+=4){const on=d.data[i+3]>115;d.data[i]=n>>16;d.data[i+1]=n>>8&255;d.data[i+2]=n&255;d.data[i+3]=on?255:0}
+  x.putImageData(d,0,0);words.set(key,c);return c;
+}
+function text(s,x,y,size,col=BK,bold=true,mid=false){const c=word(s,size,col,bold);g.drawImage(c,Math.round(mid?x-c.width/2:x),Math.round(y-c.height/2))}
+const wide=(s,size,b=true)=>word(s,size,BK,b).width;
+const R=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
+function edge(x,y,w,h,fill,up=true){
+  const[a,b,c,d]=up?[WH,BK,'#dfdfdf',DG]:[DG,WH,BK,'#dfdfdf'];
+  R(x,y,w,h,fill);R(x,y,w,1,a);R(x,y,1,h,a);R(x,y+h-1,w,1,b);R(x+w-1,y,1,h,b);
+  R(x+1,y+1,w-2,1,c);R(x+1,y+1,1,h-2,c);R(x+1,y+h-2,w-2,1,d);R(x+w-2,y+1,1,h-2,d);
+}
+function frame(x,y,w,h,caps=true){
+  const b=Math.round(FS*1.35),k=b-6;edge(x,y,w,h,GR);R(x+4,y+4,w-8,b,NV);text('Squeakby',x+9,y+4+b/2,Math.round(FS*.9),WH);
+  if(caps)for(let i=0;i<3;i++){
+    const bx=x+w-7-k-[0,k+2,2*k+2][i],by=y+7,u=Math.max(1,Math.round(k/14)),m=Math.round(k*.28);edge(bx,by,k,k,GR);
+    if(i===0)for(let j=m;j<k-m;j++){R(bx+j-u,by+j,u*2,1,BK);R(bx+k-1-j-u+1,by+j,u*2,1,BK)}
+    if(i===1){R(bx+m,by+m,k-2*m,k-2*m,BK);R(bx+m+u,by+m+2*u,k-2*m-2*u,k-2*m-3*u,GR)}
+    if(i===2)R(bx+m,by+k-m-2*u,Math.round(k*.35),2*u,BK);
+  }
+  return b;
+}
+function arrow(x,y,k){x=Math.floor(x);y=Math.floor(y);ARROW.forEach((r,j)=>{for(let i=0;i<r.length;i++)if(r[i]!==' ')R(x+i*k,y+j*k,k,k,r[i]==='X'?BK:WH)})}
+const u32=c=>{const n=parseInt(c.slice(1),16);return(255<<24|(n&255)<<16|(n>>8&255)<<8|n>>16)>>>0};
+const uW=u32(WH),uB=u32(BK),uG=u32(DG),uL=u32(GR);
+function board(){
+  const gap=gapNow(),dead=st==='dead',idle=st==='wait'&&!touch,key=Math.round(gap*S*8)+'|'+dead+idle;
+  if(key!==lastKey){
+    lastKey=key;const w=bmp.width,h=bmp.height,a=gap/2,line=a+1.15/S,f=fullGap()/2+1.15/S,wall=dead?uB:uG;
+    for(let j=0,i=0;j<h;j++)for(let q=0;q<w;q++,i++){const d=dist[i];px32[i]=d<=a?(idle?uL:uW):d<=line?uB:d<=f&&(q+j&1)?uL:wall}
+    bctx.putImageData(img,0,0);
+  }
+  g.drawImage(bmp,ox,oy);
+}
+function zone(z,s,focus){
+  const x=ox+Math.round(z.x*S),y=oy+Math.round(z.y*S),w=Math.round(z.w*S),h=Math.round(z.h*S);edge(x,y,w,h,GR);
+  let f=Math.round(FS*1.05);while(f>9&&wide(s,f)>w-10)f--;
+  text(s,x+w/2,y+h/2,f,BK,true,true);
+  if(focus){g.fillStyle=BK;for(let i=4;i<w-4;i+=2){g.fillRect(x+i,y+4,1,1);g.fillRect(x+i,y+h-5,1,1)}for(let i=4;i<h-4;i+=2){g.fillRect(x+4,y+i,1,1);g.fillRect(x+w-5,y+i,1,1)}}
+}
+function hint(s){                                      // the path stays gray until the arrow has been on START
+  const f=Math.round(FS*1.15),w=wide(s,f)+16,h=Math.round(f*1.7),x=Math.max(ox+4,Math.min(ox+bmp.width-w-4,ox+Math.round((A.x+A.w/2)*S-w/2)));
+  let y=oy+Math.round(A.y*S)-h-8;if(y<oy+2)y=oy+Math.round((A.y+A.h)*S)+8;
+  R(x-1,y-1,w+2,h+2,BK);R(x,y,w,h,WH);text(s,x+w/2,y+h/2,f,BK,true,true);
+}
+function dialog(){
+  const big=Math.round(FS*1.6),bar=Math.round(FS*1.35),lh=Math.round(FS*1.45),bh=Math.round(FS*2.5),ic=Math.max(2,Math.round(FS/7)),iw=ic*11+FS*1.6;
+  const tw=Math.max(wide(box.big,big),...box.lines.map(l=>wide(l,FS,false)));
+  const w=Math.round(Math.min(W-8,Math.max(iw+tw+FS*1.4,FS*15))),h=Math.round(bar+FS*1.4+big+box.lines.length*lh+box.buttons.length*(bh+8)+FS*1.2);
+  const x=Math.round((W-w)/2),y=Math.max(2,Math.round((H-h)/2));frame(x,y,w,h,false);
+  arrow(x+FS,y+bar+FS*1.1,ic);
+  let ty=y+bar+FS*1.4+big/2;text(box.big,x+iw,ty,big);ty+=big/2+lh/2+2;
+  for(const l of box.lines){text(l,x+iw,ty,FS,BK,false);ty+=lh}
+  ty+=FS*.1;buttons=[];
+  for(const[s,fn]of box.buttons){const bw=Math.round(FS*11),b={x:Math.round(x+(w-bw)/2),y:Math.round(ty-lh/2+FS*.5),w:bw,h:bh,fn};R(b.x-1,b.y-1,b.w+2,b.h+2,BK);edge(b.x,b.y,b.w,b.h,GR);text(s,b.x+bw/2,b.y+bh/2,Math.round(FS*1.1),BK,true,true);buttons.push(b);ty+=bh+8}
+}
+function draw(){
+  R(0,0,W,H,TL);frame(win.x,win.y,win.w,win.h);
+  const sy=win.y+win.bar+6,sh=win.stat,hw=Math.round((win.w-8)/2),big=Math.round(FS*1.1);
+  edge(win.x+4,sy,hw,sh,GR,false);edge(win.x+4+hw,sy,win.w-8-hw,sh,GR,false);
+  text('Level '+(cur+1)+' of 15',win.x+12,sy+sh/2,big);if(st!=='win')text('Deaths: '+save.deaths,win.x+12+hw,sy+sh/2,big);
+  edge(ox-2,oy-2,bmp.width+4,bmp.height+4,DG,false);board();
+  const now=performance.now();
+  zone(A,'START',st==='wait'&&now%800<500);zone(Z,'FINISH',false);
+  if(st==='wait'&&!touch)hint('Start here');
+  if(st!=='menu'&&st!=='win'&&st!=='clear'){
+    const k=Math.max(1,Math.round((cur<5?2:cur<7?1.5:1)*Math.max(1,S*1.6)));
+    if(touch||st==='dead'||seen)arrow(ox+tip.x*S,oy+tip.y*S,k);
+  }
+  if(box)dialog();
+  if((st==='menu'||st==='win')&&!touch&&seen)arrow(mpix.x,mpix.y,Math.max(1,Math.round(FS/12)));
+}
+function layout(){
+  if(st==='run'){clock();store()}
+  dpr=window.devicePixelRatio||1;const dw=Math.max(200,innerWidth*dpr),dh=Math.max(200,innerHeight*dpr);tall=dh>dw;
+  kd=Math.max(1,Math.min(Math.round(Math.min(dw/(tall?300:520),dh/(tall?520:360))),Math.round(2*dpr)));
+  W=Math.floor(dw/kd);H=Math.floor(dh/kd);cv.width=W;cv.height=H;cv.style.width=W*kd/dpr+'px';cv.style.height=H*kd/dpr+'px';g.imageSmoothingEnabled=false;
+  FS=Math.max(13,Math.min(40,Math.round(tall?Math.min(W*.047,H*.03):Math.min(W*.032,H*.052))));
+  BW=tall?600:1000;BH=tall?1000:600;
+  const bar=Math.round(FS*1.35),stat=Math.round(FS*1.8),ch=bar+stat+16;
+  S=Math.min((W-20)/BW,(H-ch-8)/BH);
+  const w=Math.floor(BW*S),h=Math.floor(BH*S);
+  win={w:w+12,h:h+ch,bar,stat};win.x=Math.round((W-win.w)/2);win.y=Math.max(0,Math.round((H-win.h)/2));ox=win.x+6;oy=win.y+bar+stat+10;
+  bmp=document.createElement('canvas');bmp.width=w;bmp.height=h;bctx=bmp.getContext('2d');img=bctx.createImageData(w,h);px32=new Uint32Array(img.data.buffer);dist=new Float32Array(w*h);
+  words.clear();const keep=st;loadLevel();if(keep==='menu'||keep==='win'||keep==='clear')set(keep);
+}
+function tick(){
+  const t=performance.now()-stAt;
+  if(st==='run'&&leftAt)check();
+  else if(st==='dead'&&t>380){if(!touch)tip={...ptr};toWait()}
+  else if(st==='clear'&&t>(save.lv===7?2200:750)){box=null;loadLevel()}
+  draw();requestAnimationFrame(tick);
+}
+addEventListener('resize',layout);
+layout();menu();requestAnimationFrame(tick);
+</script>
+</body>
+</html>
